@@ -1,129 +1,177 @@
-# Развёртывание Lighthouse для ClickHouse с помощью Ansible
+# Сбор и просмотр логов: ClickHouse, Vector и Lighthouse
 
-Плейбук [`site.yml`](site.yml) устанавливает [Lighthouse](https://github.com/VKCOM/lighthouse) на узлы группы `lighthouse` и публикует веб-интерфейс через Nginx на порту `80`. В браузере можно просматривать таблицы ClickHouse, фильтровать данные и выполнять SQL-запросы на чтение.
+[Плейбук Ansible](site.yml) разворачивает стенд на четырёх узлах. Vector читает локальные журналы на `vector-01` и отправляет события в ClickHouse. На двух веб-серверах Nginx публикует [Lighthouse](https://github.com/VKCOM/lighthouse), через который можно просматривать таблицы и выполнять SQL-запросы на чтение.
 
-**Сейчас запускается только Lighthouse.** Секции ClickHouse и Vector закомментированы и в [плейбуке](site.yml), и в [списке зависимостей](requirements.yml). Для просмотра данных нужен уже работающий сервер ClickHouse, доступный из браузера.
+**При первом запуске нужна таблица.** Роль ClickHouse создаёт базу `logs`, но не таблицу `logs.system_logs`. Чтобы Vector мог записывать события сразу после запуска, сначала [разверните ClickHouse и создайте таблицу](#первый-запуск), затем запустите остальные роли.
 
-## Состав стенда
+## Схема стенда
 
-Адреса взяты из [`inventory/prod.yml`](inventory/prod.yml). Перед запуском замените их на адреса своих машин.
+```mermaid
+flowchart LR
+    F["/var/log/messages или /var/log/syslog"] --> V["Vector · vector-01"]
+    V -->|"JSONEachRow · HTTP 8123"| CH[("ClickHouse · logs.system_logs")]
+    B["Браузер"] -->|"Загрузка интерфейса · HTTP 80"| L["Nginx + Lighthouse<br/>lighthouse-01 или ubuntu-01"]
+    B -->|"Запросы к данным · HTTP 8123"| CH
+```
 
-| Группа | Хост | IP-адрес | Что делает текущий плейбук |
+| Группа Ansible | Узел | Адрес из [инвентаря](inventory/prod.yml) | Назначение |
 |---|---|---|---|
-| `lighthouse` | `lighthouse-01` | `10.65.6.203` | Устанавливает Lighthouse и Nginx |
-| `lighthouse` | `ubuntu-01` | `10.65.6.200` | Устанавливает Lighthouse и Nginx |
-| `clickhouse` | `clickhouse-01` | `10.65.6.201` | Не изменяет сервер базы данных |
-| `vector` | `vector-01` | `10.65.6.202` | Не изменяет сборщик логов |
+| `clickhouse` | `clickhouse-01` | `10.65.6.201` | Хранение событий, HTTP-интерфейс на порту `8123` |
+| `vector` | `vector-01` | `10.65.6.202` | Чтение локальных журналов и отправка событий |
+| `lighthouse` | `lighthouse-01` | `10.65.6.203` | [Веб-интерфейс Lighthouse](http://10.65.6.203/) |
+| `lighthouse` | `ubuntu-01` | `10.65.6.200` | [Вторая копия Lighthouse](http://10.65.6.200/) |
 
-Nginx отдаёт браузеру статические файлы Lighthouse. Запросы к ClickHouse выполняет сам браузер: [шаблон Nginx](https://github.com/darthdavvlanas/lighthouse/blob/main/templates/nginx.conf.j2) не проксирует их на сервер базы данных. Поэтому доступность веб-страницы на порту `80` и доступность ClickHouse на порту `8123` проверяются отдельно.
+Vector собирает логи только с `vector-01`. Оба экземпляра Lighthouse отдают статические файлы, а [конфигурация Nginx](https://github.com/darthdavvlanas/lighthouse/blob/main/templates/nginx.conf.j2) не проксирует запросы к ClickHouse. Браузер обращается к базе напрямую.
 
-## Быстрый запуск
+## Как работает плейбук
 
-На управляющей машине нужны Ansible и Git. На целевых узлах нужны SSH-доступ, Python 3, systemd, утилиты для распаковки `.tar.gz`, доступ к GitHub и репозиториям пакетов. Пользователю SSH нужны права на повышение привилегий: в плейбуке задано `become: true`.
+Все три этапа [`site.yml`](site.yml) выполняются последовательно с повышением привилегий (`become: true`). Роли загружаются из репозиториев, перечисленных в [`requirements.yml`](requirements.yml).
 
-> **Перед запуском:** роль заменяет основной файл `/etc/nginx/nginx.conf`, а не добавляет отдельный виртуальный хост. Если Nginx уже обслуживает другие сайты, сначала сравните их настройки с шаблоном роли. При изменении существующего файла Ansible создаёт резервную копию.
+1. **[ClickHouse](https://github.com/darthdavvlanas/ansible-clickhouse).** Роль определяет пакетный менеджер, устанавливает сервер и клиент, формирует конфигурацию и запускает `clickhouse-server`. После проверки готовности TCP-порта `9000` роль [создаёт отсутствующие базы](https://github.com/darthdavvlanas/ansible-clickhouse/blob/master/tasks/configure/db.yml). На Fedora 44 используется [DNF5](https://github.com/darthdavvlanas/ansible-clickhouse/blob/master/tasks/install/dnf5.yml).
+2. **[Vector](https://github.com/darthdavvlanas/vector).** Роль создаёт системного пользователя `vector`, устанавливает бинарный файл и проверяет конфигурацию перед записью в `/etc/vector/vector.yaml`. [Источник](https://github.com/darthdavvlanas/vector/blob/main/templates/vector.yml.j2) читает `/var/log/messages` и `/var/log/syslog` с начала при первом обнаружении. Приёмник `clickhouse_sink` отправляет события на первый узел группы `clickhouse`. При изменении конфигурации или unit-файла обработчик перезапускает службу.
+3. **[Lighthouse](https://github.com/darthdavvlanas/lighthouse).** Роль распаковывает интерфейс в `/var/www/lighthouse/lighthouse-master`, устанавливает Nginx и проверяет новый конфиг командой `nginx -t`. В семействе Red Hat при включённом SELinux файлам назначается контекст `httpd_sys_content_t`. При изменении конфига обработчик включает автозапуск и перезапускает Nginx.
 
-### Получить проект и настроить инвентарь
+> Роль Lighthouse [заменяет основной файл](https://github.com/darthdavvlanas/lighthouse/blob/main/tasks/install_nginx.yml) `/etc/nginx/nginx.conf` с резервным копированием, а не добавляет отдельный виртуальный хост. Если на узле уже есть сайты, проверьте шаблон до запуска.
+
+## Настройки ClickHouse и доступ
+
+В [`group_vars/clickhouse/vars.yml`](group_vars/clickhouse/vars.yml) заданы три переменные. Адреса вычисляются из инвентаря, поэтому при переносе стенда сначала обновите `ansible_host` у всех узлов.
+
+| Переменная | Значение для текущего стенда | Результат |
+|---|---|---|
+| `clickhouse_listen_host_custom` | `10.65.6.201` | Сервер слушает адрес узла в дополнение к локальным адресам. |
+| `clickhouse_networks_default` | `::1`, `127.0.0.1`, `10.65.6.202/32` | Для пользователей `default` и `readonly` разрешены локальные подключения и адрес первого узла группы `vector`. |
+| `clickhouse_dbs_custom` | `name: logs`, `state: present` | База `logs` создаётся, если она отсутствует. |
+
+В [роли Vector](https://github.com/darthdavvlanas/vector/blob/main/defaults/main.yml) задано `vector_clickhouse_use_default: true`. Без секции `auth` [HTTP-интерфейс ClickHouse](https://clickhouse.com/docs/concepts/features/connect-to-clickhouse/protocols/http) использует пользователя `default` с пустым паролем. В текущей конфигурации `--ask-vault-pass` не нужен.
+
+**Используйте такой режим только в изолированной учебной сети.** Отдельный адрес рабочей станции с браузером в список доступа не добавлен. Для работы из другой сети настройте отдельного пользователя только для чтения с доступом с фактического IP клиента. Не открывайте беспарольный доступ для всей сети.
+
+## Подготовка
+
+- **Управляющая машина:** Git и Ansible. Для Fedora 44 с Python 3.14 рекомендуется `ansible-core` 2.20 или новее.
+- **Целевые узлы:** SSH, Python 3, systemd, права `sudo`, доступ к репозиториям пакетов и архивам. Для Vector нужна архитектура x86_64, для распаковки архивов нужны `tar` и `gzip`. Роль ClickHouse проверяет SSE4.2; для DNF5 требуется `python3-libdnf5`.
+- **Сеть:** контроллеру нужен SSH-доступ ко всем четырём узлам. С `vector-01` нужен доступ к `clickhouse-01:8123`. Браузеру нужны порт `80` выбранного веб-сервера и порт `8123` ClickHouse. Плейбук не меняет правила межсетевого экрана.
 
 ```bash
 git clone https://github.com/darthdavvlanas/site.git
 cd site
-ansible-inventory --graph
 ```
 
-Выполняйте команды из корня проекта. Файл [`ansible.cfg`](ansible.cfg) задаёт инвентарь `./inventory/prod.yml`, каталог ролей `./roles` и автоматический поиск Python. Если имя пользователя SSH отличается от локального, задайте `ansible_user` в инвентаре или передайте `-u ИМЯ_ПОЛЬЗОВАТЕЛЯ`.
+Замените адреса в [`inventory/prod.yml`](inventory/prod.yml) на свои. При необходимости задайте `ansible_user` или передайте `-u ИМЯ_ПОЛЬЗОВАТЕЛЯ`. Запускайте команды из корня проекта: [`ansible.cfg`](ansible.cfg) задаёт путь к инвентарю и локальный каталог `./roles`, который [не хранится в Git](.gitignore).
 
-### Установить роль
+### Установка зависимостей
 
-В [`requirements.yml`](requirements.yml) указан SSH-адрес [роли Lighthouse](https://github.com/darthdavvlanas/lighthouse). Если на управляющей машине настроен SSH-доступ к GitHub, выполните:
+В `requirements.yml` указаны SSH-адреса GitHub. Если SSH-доступ к GitHub настроен, установите все роли одной командой:
 
 ```bash
 ansible-galaxy role install -r requirements.yml -p ./roles
 ```
 
-Если ключ для GitHub не настроен, вместо предыдущей команды установите публичную роль по HTTPS:
+Если SSH-ключ для GitHub не настроен, вместо этой команды используйте HTTPS:
 
 ```bash
-ansible-galaxy role install 'git+https://github.com/darthdavvlanas/lighthouse.git,main,lighthouse' -p ./roles
+ansible-galaxy role install -p ./roles \
+  'git+https://github.com/darthdavvlanas/ansible-clickhouse.git,master,clickhouse' \
+  'git+https://github.com/darthdavvlanas/vector.git,main,vector' \
+  'git+https://github.com/darthdavvlanas/lighthouse.git,main,lighthouse'
 ```
 
-Каталог `roles/` исключён из Git через [`.gitignore`](.gitignore). После клонирования проекта на другую машину установку зависимостей нужно повторить.
+Версии ролей не закреплены. При повторной установке `ansible-galaxy` может пропустить уже установленные роли. Для обновления добавьте `--force` к выбранной команде, предварительно сохранив локальные правки в `roles/`.
 
-### Проверить цели и запустить плейбук
+### Проверка перед запуском
 
 ```bash
+ansible-inventory --graph
 ansible-playbook site.yml --syntax-check
 ansible-playbook site.yml --list-hosts
-ansible lighthouse -m ansible.builtin.ping
-ansible-playbook site.yml --diff
+ansible all -m ansible.builtin.ping
 ```
 
-Первые две команды проверяют синтаксис и список целей без подключения к серверам. Команда `ping` проверяет подключение Ansible и запуск Python. Если для `sudo` требуется пароль, добавьте к запуску плейбука `--ask-become-pass`.
+Ожидаются три группы и четыре узла: один ClickHouse, один Vector и два Lighthouse. Только последняя команда подключается к серверам и проверяет запуск Python. Если `sudo` запрашивает пароль, добавляйте `--ask-become-pass` к командам с повышением привилегий.
 
-Чтобы сначала развернуть интерфейс только на одном узле, вместо последней команды выполните:
+## Первый запуск
+
+### Развернуть ClickHouse
+
+На управляющей машине выполните:
 
 ```bash
-ansible-playbook site.yml --limit lighthouse-01 --diff
+ansible-playbook site.yml --limit clickhouse
 ```
 
-## Как работает роль
+На `clickhouse-01` проверьте наличие базы. Результат `1` означает, что база создана.
 
-1. **Загрузка и распаковка.** [Задачи установки Lighthouse](https://github.com/darthdavvlanas/lighthouse/blob/main/tasks/install_lighthouse.yml) скачивают архив ветки `master` проекта VKCOM на каждый целевой узел, создают `/var/www/lighthouse` и распаковывают туда файлы. Если `lighthouse-master/index.html` уже существует, распаковка пропускается. Повторный запуск сам по себе не обновляет уже распакованный интерфейс.
-2. **Настройка Nginx.** [Задачи установки Nginx](https://github.com/darthdavvlanas/lighthouse/blob/main/tasks/install_nginx.yml) устанавливают пакет через системный менеджер пакетов и формируют конфигурацию из шаблона. Перед заменой файла Ansible проверяет новый конфиг командой `nginx -t -c %s`, где `%s` обозначает временный файл.
-3. **Права на файлы.** [Роль](https://github.com/darthdavvlanas/lighthouse/blob/main/tasks/nginx_permissions.yml) рекурсивно назначает владельца и группу для каталога Lighthouse: `www-data` в семействе Debian и `nginx` в остальных случаях. В семействе Red Hat при включённом SELinux устанавливается контекст `httpd_sys_content_t`.
-4. **Запуск службы.** При изменении конфигурации срабатывает [обработчик](https://github.com/darthdavvlanas/lighthouse/blob/main/handlers/main.yml) `Start nginx service`: он перечитывает конфигурацию systemd, включает автозапуск и перезапускает Nginx.
+```bash
+clickhouse-client --query 'EXISTS DATABASE logs'
+```
 
-### Переменные Lighthouse
+### Создать таблицу для событий
 
-Значения заданы в [`defaults/main.yml` роли](https://github.com/darthdavvlanas/lighthouse/blob/main/defaults/main.yml). Переопределения для всей группы можно разместить в `group_vars/lighthouse.yml` рядом с плейбуком.
+На `clickhouse-01` запустите `clickhouse-client` и выполните SQL ниже. Это минимальная схема для текущего [шаблона Vector](https://github.com/darthdavvlanas/vector/blob/main/templates/vector.yml.j2), а не задача плейбука.
 
-| Переменная | По умолчанию | Назначение |
-|---|---|---|
-| `lighthouse_url` | [Архив VKCOM/lighthouse](https://github.com/VKCOM/lighthouse/archive/refs/heads/master.tar.gz) | Источник файлов интерфейса |
-| `lighthouse_archive` | `/tmp/lighthouse.tar.gz` | Путь к архиву на целевом узле |
-| `lighthouse_inst_dir` | `/var/www/lighthouse` | Базовый каталог для директивы `root` в Nginx |
+```sql
+CREATE TABLE IF NOT EXISTS logs.system_logs
+(
+    received_at DateTime64(3) DEFAULT now64(3),
+    host String,
+    file String,
+    message String
+)
+ENGINE = MergeTree
+ORDER BY (host, received_at);
+```
 
-Путь `/var/www/lighthouse` в задачах распаковки и назначения прав указан напрямую. Не меняйте только `lighthouse_inst_dir`: иначе Nginx будет искать файлы не там, куда их распаковала роль.
+Поле `received_at` хранит время поступления записи в ClickHouse, а не время события в исходном журнале. Дополнительные поля Vector пропускаются благодаря `skip_unknown_fields: true`. Если таблица уже есть, `IF NOT EXISTS` не меняет её схему: проверьте её командой `DESCRIBE TABLE logs.system_logs;`.
+
+### Запустить Vector и Lighthouse
+
+На `vector-01` проверьте доступ к таблице. Для текущего инвентаря ожидается строка с именем `default` и числом записей, в том числе `0` для пустой таблицы.
+
+```bash
+curl --noproxy '*' -fsSG 'http://10.65.6.201:8123/' \
+  --data-urlencode 'query=SELECT currentUser(), count() FROM logs.system_logs'
+```
+
+На управляющей машине запустите два оставшихся этапа:
+
+```bash
+ansible-playbook site.yml --limit 'vector:lighthouse'
+```
+
+Когда таблица подготовлена, все три роли можно запускать одной командой:
+
+```bash
+ansible-playbook site.yml
+```
 
 ## Проверка результата
 
-После запуска проверьте, что у обоих узлов в `PLAY RECAP` указано `failed=0` и `unreachable=0`. Затем проверьте службу и HTTP-ответ:
+В `PLAY RECAP` проверьте `failed=0` и `unreachable=0` для всех целевых узлов. Затем с управляющей машины проверьте службы и обе страницы:
 
 ```bash
-ansible lighthouse -b -m ansible.builtin.command -a 'nginx -t'
+ansible clickhouse -m ansible.builtin.command -a 'systemctl is-active clickhouse-server'
+ansible vector -m ansible.builtin.command -a 'systemctl is-active vector'
 ansible lighthouse -m ansible.builtin.command -a 'systemctl is-active nginx'
+ansible lighthouse -b -m ansible.builtin.command -a 'nginx -t'
 curl -fsSI http://10.65.6.203/
 curl -fsSI http://10.65.6.200/
 ```
 
-Ожидаются состояние `active` и HTTP-статус `200`. Откройте в браузере [Lighthouse на lighthouse-01](http://10.65.6.203/) или [Lighthouse на ubuntu-01](http://10.65.6.200/). Адреса из примера доступны только при наличии маршрута в сеть стенда.
+Службы должны вернуть `active`, а Nginx на обоих адресах должен ответить `200 OK`. Чтобы проверить доставку данных, в `clickhouse-client` на `clickhouse-01` или в SQL-редакторе Lighthouse выполните:
 
-Если интерфейс открылся, но данные не загружаются, проверьте HTTP-интерфейс ClickHouse с машины, на которой запущен браузер:
-
-```bash
-curl -fsS http://10.65.6.201:8123/ping
+```sql
+SELECT received_at, host, file, message
+FROM logs.system_logs
+ORDER BY received_at DESC
+LIMIT 10;
 ```
 
-Ответ `Ok.` подтверждает доступность сервера, но не права на чтение таблиц. Для работы с базой укажите в Lighthouse адрес ClickHouse и используйте учётную запись с необходимыми правами.
+## Если данные не появляются
 
-## Как подключить ClickHouse и Vector
-
-Для полного стенда [Vector](https://github.com/darthdavvlanas/vector) читает системные логи и отправляет их в таблицу `logs.system_logs` в [ClickHouse](https://github.com/darthdavvlanas/ansible-clickhouse). Lighthouse позволяет просматривать эти данные. В текущей версии проекта эта цепочка автоматически не разворачивается.
-
-1. Добавьте роли `clickhouse` и `vector` в существующий список `roles:` в `requirements.yml`, сохранив `lighthouse`. Для Fedora 44 с DNF5 используйте приведённый ниже форк вместо закомментированной роли `AlexeySetevoi` версии `1.13`.
-
-   ```yaml
-   - name: clickhouse
-     src: https://github.com/darthdavvlanas/ansible-clickhouse.git
-     scm: git
-     version: master
-
-   - name: vector
-     src: https://github.com/darthdavvlanas/vector.git
-     scm: git
-     version: main
-   ```
-
-2. Раскомментируйте соответствующие блоки в `site.yml`, сохранив порядок ClickHouse, Vector, Lighthouse. Повторно установите зависимости и проверьте список целей через `ansible-playbook site.yml --list-hosts`.
-3. Сначала запустите `ansible-playbook site.yml --limit clickhouse`. До запуска Vector подготовьте базу `logs`, таблицу `system_logs` и доступ к HTTP-интерфейсу ClickHouse с узла `vector-01`. По умолчанию роль ClickHouse слушает только локальные адреса. Не открывайте беспарольный доступ для всей сети.
-4. Убедитесь, что пользователь службы Vector может читать хотя бы один из файлов `/var/log/messages` или `/var/log/syslog`. Запустите `ansible-playbook site.yml` и проверьте появление записей в таблице.
+| Симптом | Что проверить |
+|---|---|
+| Vector возвращает `403 Forbidden` | Повторите HTTP-запрос с `vector-01`. Сверьте IP клиента с `clickhouse_networks_default` и способ входа с настройками пользователя. В журнале `/var/log/clickhouse-server/clickhouse-server.log` найдите причину отказа. |
+| Проверка Vector прошла, но запись завершается ошибкой | [Проверка соединения](https://github.com/vectordotdev/vector/blob/v0.63.0/src/sinks/clickhouse/config.rs#L457-L475) выполняет `SELECT 1`, а не вставку. Проверьте таблицу, её схему, права на запись и вывод `sudo journalctl -u vector -n 50 --no-pager`. |
+| Таблица пустая, ошибок записи нет | Проверьте, что хотя бы один из файлов `/var/log/messages` и `/var/log/syslog` существует, пополняется и доступен системному пользователю `vector`. Если логи ведутся только в journald, текущий файловый источник их не читает. |
+| Lighthouse открывается, но таблицы недоступны | Проверьте с компьютера с браузером доступ к `http://10.65.6.201:8123/ping` и права учётной записи. Ответ `Ok.` подтверждает доступность сервера, но не разрешение на чтение таблиц. |
