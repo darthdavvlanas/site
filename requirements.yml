@@ -1,13 +1,13 @@
 ---
 roles:
-  # - name: clickhouse
-  #   src: git@github.com:AlexeySetevoi/ansible-clickhouse.git
-  #   scm: git
-  #   version: "1.13"
+  - name: clickhouse
+    src: git@github.com:darthdavvlanas/ansible-clickhouse.git
+    scm: git
+    # version: "1.13"
 
-  # - name: vector
-  #   src: git@github.com:darthdavvlanas/vector.git
-  #   scm: git
+  - name: vector
+    src: git@github.com:darthdavvlanas/vector.git
+    scm: git
 
   - name: lighthouse
     src: git@github.com:darthdavvlanas/lighthouse.git

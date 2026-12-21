@@ -1,0 +1,12 @@
+---
+clickhouse_listen_host_custom:
+  - "{{ ansible_host }}"
+
+clickhouse_networks_default:
+  - "::1"
+  - "127.0.0.1"
+  - "{{ hostvars[groups['vector'][0]]['ansible_host'] }}/32"
+
+clickhouse_dbs_custom:
+  - name: logs
+    state: present
