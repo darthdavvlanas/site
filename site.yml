@@ -1,15 +1,15 @@
 ---
-# - name: Install Clickhouse
-#   hosts: clickhouse
-#   become: true
-#   roles:
-#     - clickhouse
+- name: Install Clickhouse
+  hosts: clickhouse
+  become: true
+  roles:
+    - clickhouse
 
-# - name: Install Vector
-#   hosts: vector
-#   become: true
-#   roles:
-#     - vector
+- name: Install Vector
+  hosts: vector
+  become: true
+  roles:
+    - vector
 
 - name: Install Lighthouse
   hosts: lighthouse
